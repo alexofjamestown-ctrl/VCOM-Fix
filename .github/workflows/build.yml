@@ -25,6 +25,9 @@ jobs:
           #include <unistd.h>
           #define BLOCK 0x00050000u
           #define LIMIT 3
+          #define WIDE_TOP 15
+          #define WIDE_BOTTOM 8
+          static bool wide=false;
           #define BACKUP "sdmc:/3ds/vcom-original.bin"
           static u8 saved[2], original[2], live[2];
           static bool changed[2];
@@ -55,7 +58,13 @@ jobs:
           }
           static Result write_live(int i,u8 v) {
               // Only these two documented registers, one byte each.
-              return MCUHWC_WriteRegister((u8)(3+i),&v,1);
+              Result r=MCUHWC_WriteRegister((u8)(3+i),&v,1);
+              if(R_FAILED(r)) return r;
+              u8 readback=0;
+              r=MCUHWC_ReadRegister((u8)(3+i),&readback,1);
+              if(R_FAILED(r)) return r;
+              if(readback!=v) return (Result)-1;
+              return 0;
           }
           static bool restore_live(void) {
               bool ok=true;
@@ -68,12 +77,13 @@ jobs:
           }
           static bool adjust(int i,int delta) {
               int v=(int)live[i]+delta;
-              if(v<0 || v>255 || abs(v-original[i])>LIMIT) {snprintf(message,sizeof message,"Limit: +/- %d from original.",LIMIT);return true;}
+              int limit=wide?(i?WIDE_BOTTOM:WIDE_TOP):LIMIT;
+              if(v<0 || v>255 || abs(v-original[i])>limit) {snprintf(message,sizeof message,"Limit: +/- %d from original.",limit);return true;}
               changed[i]=true; // restore even if the IPC call fails
               Result r=write_live(i,(u8)v);
-              if(R_FAILED(r)) {status("Preview failed",r);restore_live();return false;}
+              if(R_FAILED(r)) {status("Write/readback failed",r);restore_live();return false;}
               live[i]=(u8)v;
-              snprintf(message,sizeof message,"Preview %s: %u",i?"bottom":"top",(unsigned)live[i]);
+              snprintf(message,sizeof message,"Readback OK %s: %u",i?"bottom":"top",(unsigned)live[i]);
               return true;
           }
           static void pattern(gfxScreen_t screen,int mode) {
@@ -88,23 +98,6 @@ jobs:
                   else {p*=3;fb[p]=fb[p+1]=fb[p+2]=(u8)v;}
               }
           }
-          #ifdef ENABLE_EXPERIMENTAL_NAND_SAVE
-          static bool commit(const u8 *target) {
-              u8 before[2],check[2];
-              Result r=CFG_GetConfigInfoBlk4(2,BLOCK,before);
-              if(R_FAILED(r) || memcmp(before,saved,2)) {snprintf(message,sizeof message,"Config changed; reboot first.");return false;}
-              r=CFG_SetConfigInfoBlk4(2,BLOCK,target);
-              if(R_SUCCEEDED(r)) r=CFG_UpdateConfigSavegame();
-              if(R_SUCCEEDED(r)) r=CFG_GetConfigInfoBlk4(2,BLOCK,check);
-              if(R_SUCCEEDED(r) && !memcmp(check,target,2)) {memcpy(saved,target,2);return true;}
-              // Best-effort rollback to the pre-commit bytes.
-              Result rr=CFG_SetConfigInfoBlk4(2,BLOCK,before);
-              if(R_SUCCEEDED(rr)) rr=CFG_UpdateConfigSavegame();
-              if(R_SUCCEEDED(rr)) rr=CFG_GetConfigInfoBlk4(2,BLOCK,check);
-              snprintf(message,sizeof message,"Save failed; rollback %s",R_SUCCEEDED(rr)&&!memcmp(check,before,2)?"OK":"UNVERIFIED");
-              return false;
-          }
-          #endif
           static void wait_exit(void) {
               while(aptMainLoop()) {hidScanInput();if(hidKeysDown()&KEY_START)break;gfxFlushBuffers();gfxSwapBuffers();gspWaitForVBlank();}
           }
@@ -125,49 +118,39 @@ jobs:
                   if(R_FAILED(r) || observed!=saved[i]) {printf("Live VCOM differs or unreadable.\nNo writes made. Reboot and retry.\nSTART exits.\n");goto fail;}
               }
               // Do not assume these are safe for IPS. Require explicit confirmation.
-              printf("Experimental VCOM utility\nDual TN New 3DS XL ONLY.\nHardware not tested.\nA: confirm dual TN and proceed\nSTART: exit without changes\n");
+              printf("VCOM Preview v0.2\nDual TN New 3DS XL ONLY.\nHardware not tested.\nA: confirm dual TN and proceed\nSTART: exit without changes\n");
               bool confirmed=false;
               while(aptMainLoop()){hidScanInput();u32 k=hidKeysDown();if(k&KEY_START)break;if(k&KEY_A){confirmed=true;break;}gfxFlushBuffers();gspWaitForVBlank();}
               if(!confirmed)goto done;
-              int mode=0,selected=0,confirm=0; bool locked=false,first=true; u64 last_change=0;
+              int mode=0,selected=0; bool arm_wide=false; bool locked=false,first=true; u64 last_change=0;
               while(aptMainLoop()) {
                   hidScanInput();u32 k=hidKeysDown();
                   if(k&KEY_START)break;
                   bool expired=(changed[0]||changed[1]) && osGetTime()-last_change>=30000;
-                  if(expired){if(!restore_live())locked=true;confirm=0;snprintf(message,sizeof message,"Preview timed out; reset or reboot.");}
-                  if(k&KEY_B){if(!restore_live())locked=true;confirm=0;}
-                  #ifdef ENABLE_EXPERIMENTAL_NAND_SAVE
-                  else if(!locked && confirm) {
-                      if(k&KEY_A) {
-                          u8 target[2];memcpy(target,confirm==1?live:original,2);
-                          if(commit(target)) {snprintf(message,sizeof message,"Saved. Exit and reboot.");locked=true;}
-                          else {locked=true;}
-                          confirm=0;
-                      }
+                  if(expired){if(!restore_live())locked=true;else snprintf(message,sizeof message,"Preview timed out; restored.");arm_wide=false;}
+                  if(k&KEY_B){if(!restore_live())locked=true;else snprintf(message,sizeof message,"Restored saved values.");arm_wide=false;}
+                  else if(!locked && arm_wide) {
+                      if(k&KEY_A) {wide=true;arm_wide=false;snprintf(message,sizeof message,"Wider preview enabled.");}
                   }
-          #endif
                   else if(!locked) {
+                      if((k&KEY_X) && !wide) {
+                          if(!restore_live())locked=true;else arm_wide=true;
+                      }
+                      else {
                       if(k&(KEY_UP|KEY_DOWN))selected=1-selected;
                       if(k&KEY_LEFT) {last_change=osGetTime();if(!adjust(selected,-1))locked=true;}
                       else if(k&KEY_RIGHT) {last_change=osGetTime();if(!adjust(selected,1))locked=true;}
                       if(k&KEY_Y)mode=(mode+1)%4;
-                      #ifdef ENABLE_EXPERIMENTAL_NAND_SAVE
-                      if(!locked && (k&KEY_X))confirm=1;
-                      if(!locked && (k&KEY_SELECT))confirm=2;
-          #endif
+                      }
                   }
                   if(first || k || expired) {
                   first=false;
                   consoleSelect(&menu); printf("\x1b[H\x1b[2J");
                   printf("VCOM  orig  saved  preview\n%c Top  %3u   %3u    %3u\n%c Bot  %3u   %3u    %3u\n",selected==0?'>':' ',original[0],saved[0],live[0],selected==1?'>':' ',original[1],saved[1],live[1]);
-                  if(confirm)printf("%s to NAND?\nA confirms / B cancels\n",confirm==1?"Save preview":"Restore original");
+                  if(arm_wide)printf("UNVERIFIED voltage range!\nTop +/-15, bottom +/-8.\nA enable / B cancel\n");
                   else {
                       printf("Up/down screen; left/right step\nY pattern; B undo; START exit\n");
-          #ifdef ENABLE_EXPERIMENTAL_NAND_SAVE
-                      printf("X save; SELECT restore backup\n");
-          #else
-                      printf("Preview only. No NAND writes.\n");
-          #endif
+                      printf("%s\n",wide?"Wide preview. No NAND writes.":"X: wider range (experimental)");
                   }
                   printf("%.39s\n",message);
                   pattern(GFX_TOP,mode);pattern(GFX_BOTTOM,mode);gfxFlushBuffers();
@@ -201,6 +184,7 @@ jobs:
           make
       - uses: actions/upload-artifact@v4
         with:
-          name: VcomPreview-3dsx
+          name: VcomPreview-v02-3dsx
           path: VcomPreview.3dsx
           if-no-files-found: error
+
